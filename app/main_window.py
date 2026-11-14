@@ -9,7 +9,7 @@ Based on cad2gdml's MainWindow design:
 """
 
 import os
-from typing import Optional
+from typing import List, Optional
 from pathlib import Path
 
 from PyQt6.QtWidgets import (
@@ -661,6 +661,11 @@ class MainWindow(QMainWindow):
 
     def _on_export_gdml(self):
         """Export GDML file with all placement overrides applied."""
+        # Volumes without a material would silently export as vacuum.
+        missing = self._gdml_agent.get_volumes_without_material()
+        if missing and not self._confirm_export_without_materials(missing):
+            return
+
         file_path, _ = QFileDialog.getSaveFileName(
             self, "Export GDML", "",
             "GDML Files (*.gdml);;All Files (*)"
@@ -698,6 +703,40 @@ class MainWindow(QMainWindow):
         self._export_thread.finished.connect(self._export_worker.deleteLater)
         self._export_thread.finished.connect(self._export_thread.deleteLater)
         self._export_thread.start()
+
+    def _confirm_export_without_materials(self, missing: List[dict]) -> bool:
+        """Ask what to do about volumes that would export as vacuum.
+
+        Args:
+            missing: entries from GdmlAgent.get_volumes_without_material().
+
+        Returns:
+            True to export anyway, False to cancel or fix the materials first.
+        """
+        shown = missing[:12]
+        lines = [f"  • {m['name']}   ({m['file']})" for m in shown]
+        if len(missing) > len(shown):
+            lines.append(f"  … and {len(missing) - len(shown)} more")
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Materials Not Assigned")
+        box.setText(f"{len(missing)} volume(s) have no material assigned.")
+        box.setInformativeText(
+            "The exported GDML references G4_Galactic (vacuum) for them.\n\n"
+            + "\n".join(lines))
+        assign_btn = box.addButton("Assign Materials…",
+                                   QMessageBox.ButtonRole.ActionRole)
+        export_btn = box.addButton("Export Anyway",
+                                   QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(export_btn)
+        box.exec()
+
+        if box.clickedButton() is assign_btn:
+            self._open_material_dialog()
+            return False
+        return box.clickedButton() is export_btn
 
     def _on_export_progress(self, percent: int, message: str):
         self._task_update(percent, f"Exporting GDML — {message}")

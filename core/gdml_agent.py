@@ -11,7 +11,7 @@ for the GDML data module. Manages the lifecycle of all GDML data nodes:
 """
 
 import uuid
-from typing import List, Optional, Dict, Tuple
+from typing import List, Optional, Dict, Tuple, Set
 from pathlib import Path
 
 from .gdml_tree import GdmlNode, GdmlNodeType, Placement
@@ -315,6 +315,40 @@ class GdmlAgent:
             if m:
                 mats.add(m)
         return list(mats)
+
+    def get_volumes_without_material(self) -> List[Dict[str, str]]:
+        """Collect the logical volumes that carry no material reference.
+
+        The writer falls back to G4_Galactic (vacuum) for those, so the export
+        path warns about them before a file is produced.
+
+        Returns:
+            A list of {"name": volume name, "file": source file name}, one entry
+            per unassigned logical volume.
+        """
+        result: List[Dict[str, str]] = []
+        seen: Set[str] = set()
+        for file_node in self.get_all_file_nodes():
+            for node in file_node.get_all_descendants():
+                if node.node_type != GdmlNodeType.VOLUME_NODE:
+                    continue
+                # A physvol holds a cloned copy of the volume it references, and
+                # the definition itself is listed too: skip the clones, else one
+                # missing material is reported once per placement.
+                if node.parent is not None and \
+                        node.parent.node_type == GdmlNodeType.PHYVOL_NODE:
+                    continue
+                mat = (node.material_name
+                       or (node.gdml_attrs or {}).get("materialref", "")
+                       or "").strip()
+                if mat:
+                    continue
+                key = f"{file_node.name}/{node.name}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                result.append({"name": node.name, "file": file_node.name})
+        return result
 
     def set_world_size(self, world_node: GdmlNode, half: float):
         """

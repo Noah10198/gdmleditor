@@ -3,7 +3,7 @@ VtkSolidFactory - VTK Solid Factory
 
 Converts parsed GDML solid parameters to vtkActor. Supports:
   - box -> vtkCubeSource
-  - sphere -> vtkSphereSource
+  - sphere -> vtkSphereSource (solid ball), hand-built shell for rmin > 0
   - tube -> vtkCylinderSource + vtkCylinderSource (inner/outer cylinder boolean subtract)
   - tessellated -> vtkPolyData (triangle mesh direct construction)
 
@@ -233,8 +233,14 @@ class VtkSolidFactory:
         starttheta = params.get("starttheta", 0.0)
         deltatheta = params.get("deltatheta", 180.0)
 
+        # A GDML <sphere> with rmin > 0 is a shell.  vtkSphereSource can only
+        # draw one radius, so the shell used to be rendered as the solid ball
+        # of radius rmax -- the wall thickness was invisible.
+        if rmin > 0 and rmin < rmax:
+            return self._create_sphere_shell(rmin, rmax, startphi, deltaphi,
+                                             starttheta, deltatheta)
+
         # VTK vtkSphereSource only supports full spheres or longitude/latitude slices
-        # For hollow spheres (rmin > 0), simplified: outer sphere only
         source = vtkSphereSource()
         source.SetRadius(rmax)
         source.SetThetaResolution(self.THETA_RESOLUTION)
@@ -248,12 +254,122 @@ class VtkSolidFactory:
         source.SetEndPhi(starttheta + deltatheta)
 
         source.Update()
-
-        if rmin > 0:
-            # Inner hole processing: could add vtkBooleanOperationPolyDataFilter here
-            pass
-
         return source.GetOutput()
+
+    def _create_sphere_shell(self, rmin: float, rmax: float,
+                             startphi: float, deltaphi: float,
+                             starttheta: float, deltatheta: float) -> vtkPolyData:
+        """Build the shell between rmin and rmax: two walls plus the cut faces.
+
+        vtkSphereSource knows a single radius, so a GDML sphere with rmin > 0
+        used to be drawn as the solid ball of radius rmax and the wall was
+        invisible.  The mesh is emitted by hand instead of with
+        vtkRotationalExtrusionFilter: the poles then get one shared vertex and
+        a 360 degree sweep is welded by index, which is what keeps the surface
+        closed and the normals facing outward.
+        """
+        r0 = max(min(rmin, rmax), 0.0)
+        dphi = max(min(deltaphi, 360.0), 0.0)
+        dtheta = max(min(deltatheta, 180.0), 0.0)
+        full_phi = abs(dphi - 360.0) < 0.001
+
+        n_k = max(8, int(round(self.THETA_RESOLUTION * dphi / 360.0)))
+        n_j = max(4, int(round(self.PHI_RESOLUTION * dtheta / 180.0)))
+        n_col = n_k if full_phi else n_k + 1
+
+        points = vtkPoints()
+        polys = vtkCellArray()
+
+        def emit(a: int, b: int, c: int) -> None:
+            if a == b or b == c or a == c:
+                return                      # collapsed at a pole
+            polys.InsertNextCell(3, (a, b, c))
+
+        def quad(p: int, q: int, r: int, s: int) -> None:
+            """Cell p-q-r-s around its border, split into two triangles."""
+            emit(p, q, r)
+            emit(p, r, s)
+
+        def theta_at(j: int) -> float:
+            return math.radians(starttheta + dtheta * j / n_j)
+
+        def phi_at(k: int) -> float:
+            return math.radians(dphi * k / n_k)
+
+        def grid(radius: float) -> List[List[int]]:
+            """Vertex indices [meridian row][azimuth column] of one wall."""
+            rows: List[List[int]] = []
+            for j in range(n_j + 1):
+                th = theta_at(j)
+                st, ct = math.sin(th), math.cos(th)
+                if abs(st) < 1e-12:
+                    # On the polar axis: one vertex shared by all columns.
+                    idx = points.GetNumberOfPoints()
+                    points.InsertNextPoint(0.0, 0.0, radius * ct)
+                    rows.append([idx] * n_col)
+                    continue
+                row = []
+                for k in range(n_col):
+                    ph = phi_at(k)
+                    row.append(points.InsertNextPoint(
+                        radius * st * math.cos(ph),
+                        radius * st * math.sin(ph),
+                        radius * ct))
+                rows.append(row)
+            return rows
+
+        outer = grid(rmax)
+        inner = grid(r0)
+
+        # Outer wall (normals +r) and inner wall (normals -r).
+        for j in range(n_j):
+            for k in range(n_k):
+                k2 = (k + 1) % n_col if full_phi else k + 1
+                quad(outer[j][k], outer[j + 1][k],
+                     outer[j + 1][k2], outer[j][k2])
+                quad(inner[j][k], inner[j][k2],
+                     inner[j + 1][k2], inner[j + 1][k])
+
+        # Flat faces where starttheta / deltatheta cut the shell.
+        for j, is_top in ((0, True), (n_j, False)):
+            if abs(math.sin(theta_at(j))) < 1e-12:
+                continue                    # the cut degenerates to a point
+            for k in range(n_k):
+                k2 = (k + 1) % n_col if full_phi else k + 1
+                if is_top:
+                    quad(outer[j][k], inner[j][k],
+                         inner[j][k2], outer[j][k2])
+                else:
+                    quad(outer[j][k], outer[j][k2],
+                         inner[j][k2], inner[j][k])
+
+        # Flat faces where startphi / deltaphi cut the shell.
+        if not full_phi:
+            for k in (0, n_col - 1):
+                for j in range(n_j):
+                    o0, o1 = outer[j][k], outer[j + 1][k]
+                    i0, i1 = inner[j][k], inner[j + 1][k]
+                    if k == 0:
+                        quad(o0, i0, i1, o1)
+                    else:
+                        quad(o0, o1, i1, i0)
+
+        pd = vtkPolyData()
+        pd.SetPoints(points)
+        pd.SetPolys(polys)
+        if abs(startphi) > 1e-9:
+            return self._rotate_z(pd, startphi)
+        return pd
+
+    def _rotate_z(self, pd: vtkPolyData, angle_deg: float) -> vtkPolyData:
+        """Spin a polydata about +Z (startphi of a revolved solid)."""
+        t = vtkTransform()
+        t.RotateZ(angle_deg)
+        f = vtkTransformPolyDataFilter()
+        f.SetInputData(pd)
+        f.SetTransform(t)
+        f.Update()
+        return f.GetOutput()
 
     def _create_torus(self, params: Dict[str, float]) -> vtkPolyData:
         """Create a torus solid using vtkParametricTorus"""

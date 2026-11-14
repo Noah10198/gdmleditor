@@ -680,8 +680,10 @@ class VtkScene:
         geometry, against the world box the new file will actually get - and
         can be panned / zoomed while the sizes are tuned.
 
-        Only the two sources are re-parameterised, so a size edit never rebuilds
-        the project geometry and never moves the camera.
+        Only the ghost's own geometry is rebuilt, so a size edit never touches
+        the project geometry.  The camera is left alone too, except for the very
+        first fit of an empty scene - there the default camera starts inside the
+        ghost, which makes the wall unreadable.
 
         Args:
             shape: BOX or SPHERE.
@@ -695,13 +697,28 @@ class VtkScene:
             self._detector_preview = preview
 
         det = preview["detector"]
+        mapper = preview["detector_actor"].GetMapper()
         if shape == SPHERE:
-            det.SetRadius(max(float(params_mm.get("rmax", 1.0)), 1e-6))
+            rmax = max(float(params_mm.get("rmax", 1.0)), 1e-6)
+            rmin = float(params_mm.get("rmin", 0.0))
+            if rmin >= rmax:
+                rmin = 0.0          # still being typed / not accepted yet
+            if rmin > 0:
+                # A sphere source only has one radius: feed the ghost the same
+                # shell mesh the committed solid gets, so the wall is visible.
+                mapper.SetInputData(self._solid_factory._create_sphere(
+                    {**params_mm, "rmin": rmin, "rmax": rmax}))
+            else:
+                det.SetRadius(rmax)
+                det.Update()
+                mapper.SetInputData(det.GetOutput())
         else:
             det.SetXLength(max(float(params_mm.get("x", 1.0)), 1e-6))
             det.SetYLength(max(float(params_mm.get("y", 1.0)), 1e-6))
             det.SetZLength(max(float(params_mm.get("z", 1.0)), 1e-6))
-        det.Update()
+            det.Update()
+            mapper.SetInputData(det.GetOutput())
+        mapper.Modified()
 
         world = preview["world"]
         if world is not None:
@@ -710,6 +727,12 @@ class VtkScene:
             world.SetZLength(float(world_size[2]))
             world.Update()
 
+        # The ghost can be far outside the current clipping range (empty scene,
+        # or a detector much bigger than the project), which leaves it invisible
+        # until something else nudges the camera.
+        if preview.pop("fit_pending", False):
+            self._renderer.ResetCamera()
+        self._renderer.ResetCameraClippingRange()
         self.render()
 
     def clear_detector_preview(self) -> None:
@@ -755,7 +778,10 @@ class VtkScene:
             det_src = vtkCubeSource()
         det_src.Update()
         det_mapper = vtkPolyDataMapper()
-        det_mapper.SetInputConnection(det_src.GetOutputPort())
+        # Feed the mapper with data, never with a connection: a sphere ghost
+        # switches between a source and a hand-built shell mesh, and a mapper
+        # that still holds a connection may keep drawing the source output.
+        det_mapper.SetInputData(det_src.GetOutput())
         det_actor = vtkActor()
         det_actor.SetMapper(det_mapper)
         prop = det_actor.GetProperty()
@@ -766,6 +792,11 @@ class VtkScene:
         self._renderer.AddActor(det_actor)
         preview["detector"] = det_src
         preview["detector_actor"] = det_actor
+        # Nothing else is drawn in an empty scene, so the default camera sits
+        # *inside* the ghost: the user then sees the inside of the wall, which
+        # looks like a smaller sphere. Frame once, in show_detector_preview,
+        # after the real sizes are applied.
+        preview["fit_pending"] = "world_actor" in preview
         return preview
 
     def get_actor_for_node(self, entry_id: str) -> Optional[vtkActor]:
