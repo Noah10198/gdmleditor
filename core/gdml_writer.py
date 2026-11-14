@@ -4,21 +4,25 @@ Preserves original structure whenever possible.
 Only adds wrapper levels for file_transforms or multi-file merge.
 Adds XML comments when placement_overrides are applied.
 
-Uses minidom for pretty-printed output (matches cad2gdml convention).
+Pretty-printed with a single ElementTree pass: the minidom round trip
+(serialise -> parse -> pretty-print) used to cost several seconds on a 10 MB
+file, most of it rebuilding a second DOM only to print it again.
 """
 
-from typing import Dict, Optional, Set, TYPE_CHECKING
+from typing import Callable, Dict, Optional, Set, TYPE_CHECKING
 import xml.etree.ElementTree as ET
-from xml.dom import minidom
 from core.gdml_tree import GdmlNode, GdmlNodeType, Placement
+from core.placement import compose_placements
 
 if TYPE_CHECKING:
     from core.materials_lib import MaterialsLib
 
 
 def _fmt(v: float) -> str:
+    # 10 significant digits keeps a round trip through the file exact enough
+    # that the reloaded model lands where the viewport showed it.
     if isinstance(v, (int, float)):
-        return f"{v:.6g}".rstrip(".")
+        return f"{v:.10g}".rstrip(".")
     return str(v)
 
 
@@ -28,6 +32,37 @@ def _strip_element_text(elem: ET.Element) -> None:
     elem.tail = None
     for child in elem:
         _strip_element_text(child)
+
+
+def _indent(elem: ET.Element, level: int = 0) -> None:
+    """Give the element tree the same 2-space layout minidom produced."""
+    pad = "\n" + "  " * level
+    if len(elem):
+        if elem.text is None or not elem.text.strip():
+            elem.text = pad + "  "
+        for child in elem:
+            _indent(child, level + 1)
+        last = elem[-1]
+        if last.tail is None or not last.tail.strip():
+            last.tail = pad
+    if level and (elem.tail is None or not elem.tail.strip()):
+        elem.tail = pad
+
+
+def _apply_ref_remap(elem: ET.Element, remap: Dict[str, str]) -> None:
+    """Rewrite attribute values that name a renamed <define> entry.
+
+    Tessellated solids reference their vertices by name in vertex1/2/3
+    attributes; physvols use ref="..." attributes. Both are plain strings, so
+    a renamed entry must be followed through every element of that file.
+    """
+    if not remap:
+        return
+    for el in elem.iter():
+        for k, v in el.attrib.items():
+            new = remap.get(v)
+            if new is not None:
+                el.set(k, new)
 
 
 def _unique(name: str, used: Set[str]) -> str:
@@ -62,13 +97,29 @@ class GdmlWriter:
         self._written_vols: Set[str] = set()
         self._written_solids: Set[str] = set()
         self._file_node: Optional[GdmlNode] = None
+        self._progress_cb: Optional[Callable[[int, str], None]] = None
+        self._done = 0
+        self._total = 0
+        self._last_pct = -1
 
     # ── Public entry point ────────────────────────────────────────
 
     def write(self, root_node: GdmlNode,
               placement_overrides: Dict[str, Placement],
               filepath: str,
-              mat_lib: Optional['MaterialsLib'] = None) -> None:
+              mat_lib: Optional['MaterialsLib'] = None,
+              progress_cb: Optional[Callable[[int, str], None]] = None) -> None:
+        """Serialise the tree to `filepath`.
+
+        progress_cb(percent, message) is called from inside the writing loop,
+        so the caller can drive a progress bar while this runs on a worker
+        thread.
+        """
+        self._progress_cb = progress_cb
+        self._done = 0
+        self._last_pct = -1
+        self._total = self._count_work(root_node)
+        self._notify(0, "Preparing")
         self._overrides = placement_overrides
         self._used_names.clear()
         self._written_vols.clear()
@@ -140,17 +191,44 @@ class GdmlWriter:
             setup.set("version", "1.0")
             ET.SubElement(setup, "world").set("ref", "World")
 
-        rough = ET.tostring(gdml, encoding="unicode")
-        pretty = minidom.parseString(rough).toprettyxml(indent="  ")
+        self._notify(90, "Serialising")
+        _indent(gdml)
+        body = ET.tostring(gdml, encoding="unicode")
+
         # Preserve original XML declaration (standalone, encoding, etc.)
         fn = files[0] if len(files) == 1 else None
-        if fn and fn.raw_declaration:
-            lines = pretty.split("\n")
-            if lines and lines[0].startswith("<?xml"):
-                lines[0] = fn.raw_declaration
-            pretty = "\n".join(lines)
+        decl = (fn.raw_declaration if fn and fn.raw_declaration
+                else '<?xml version="1.0" encoding="UTF-8"?>')
+        self._notify(97, "Writing file")
         with open(filepath, "w", encoding="utf-8") as f:
-            f.write(pretty)
+            f.write(decl + "\n" + body + "\n")
+        self._notify(100, "Done")
+
+    # ── Progress reporting ────────────────────────────────────────
+
+    @staticmethod
+    def _count_work(root_node: GdmlNode) -> int:
+        """Rough number of elements the structure pass will emit."""
+        kinds = (GdmlNodeType.SOLID_DEF, GdmlNodeType.VOLUME_NODE,
+                 GdmlNodeType.PHYVOL_NODE, GdmlNodeType.ASSEMBLY_NODE)
+        return max(1, sum(1 for d in root_node.get_all_descendants()
+                          if d.node_type in kinds))
+
+    def _notify(self, percent: int, message: str) -> None:
+        if self._progress_cb is not None:
+            self._progress_cb(percent, message)
+
+    def _tick(self) -> None:
+        """Advance the structure-phase progress (5..90 % of the whole run)."""
+        self._done += 1
+        if self._progress_cb is None:
+            return
+        pct = 5 + int(85 * min(self._done, self._total) / self._total)
+        # One notification per whole percent keeps cross-thread signals few.
+        if pct == self._last_pct:
+            return
+        self._last_pct = pct
+        self._notify(pct, "Writing structure")
 
     # ── Single-file export ────────────────────────────────────────
 
@@ -261,13 +339,84 @@ class GdmlWriter:
                 if sname:
                     world_solid_names.add(sname)
 
+        # Pass 1 — <define> entries.
+        # Two files exported from the same part share every vertex name
+        # (*_v0, *_v1, ...) with different coordinates. Keeping only the first
+        # definition silently moved the second file's tessellated vertices onto
+        # the first file's positions, so clashing entries are renamed per file
+        # and every reference in that file is rewritten accordingly.
+        #
+        # Collision handling is expensive (one attribute signature per entry),
+        # and it can only trigger for names that occur in more than one file.
+        # Files coming from unrelated parts overlap in nothing, so the names
+        # are counted first and the per-entry comparison only runs on the
+        # clash set — merging distinct geometries costs one set per file.
+        remaps: Dict[int, Dict[str, str]] = {}
+        defs_by_file: Dict[int, list] = {}
+        def_elems: Dict[int, ET.Element] = {}
+        name_files: Dict[str, int] = {}
+        multi_file_names: Set[str] = set()
+        for fn in files:
+            if not fn.raw_define_xml:
+                continue
+            try:
+                def_elem = ET.fromstring(fn.raw_define_xml)
+                _strip_element_text(def_elem)
+            except Exception:
+                continue
+            def_elems[id(fn)] = def_elem
+            for child in def_elem:
+                name = child.get("name")
+                if not name:
+                    continue
+                seen = name_files.get(name, 0)
+                if seen == 1:
+                    multi_file_names.add(name)
+                name_files[name] = seen + 1
+
+        seen_def: Dict[str, tuple] = {}
+        for fi, fn in enumerate(files):
+            def_elem = def_elems.get(id(fn))
+            if def_elem is None:
+                continue
+            remap: Dict[str, str] = {}
+            kept = []
+            for child in def_elem:
+                name = child.get("name")
+                if not name:
+                    kept.append(child)
+                    continue
+                if name not in multi_file_names:
+                    # Unique across the whole merge: nothing to compare.
+                    self._used_names.add(name)
+                    kept.append(child)
+                    continue
+                sig = tuple(sorted(child.attrib.items()))
+                prev = seen_def.get(name)
+                if prev is not None:
+                    if prev == sig:
+                        continue  # identical definition: one copy is enough
+                    new = _unique(f"{name}_f{fi}", self._used_names)
+                    remap[name] = new
+                    child.set("name", new)
+                    self._used_names.add(new)
+                else:
+                    seen_def[name] = sig
+                    self._used_names.add(name)
+                kept.append(child)
+            defs_by_file[id(fn)] = kept
+            if remap:
+                remaps[id(fn)] = remap
+        seen_def.clear()
+
         # Collect solids from all files, excluding world volume solids.
         for fn in files:
+            remap = remaps.get(id(fn))
             for d in fn.get_all_descendants():
                 if (d.node_type == GdmlNodeType.SOLID_DEF
                         and d.name
                         and d.name not in world_solid_names):
-                    self._check_write_solid(solids, d, d.name)
+                    self._check_write_solid(solids, d, d.name, remap)
 
         # World box — use the size from the first file's world node (after
         # "Redefine World" may have resized it), falling back to 200000 mm.
@@ -318,18 +467,20 @@ class GdmlWriter:
             if wv is None:
                 continue
 
+            remap = remaps.get(id(fn))
+
             # Write logical volumes (excluding the world volume itself)
             for c in fn.children:
                 if (c.node_type == GdmlNodeType.VOLUME_NODE
                         and c.name != wv.name):
                     self._write_volume_to_structure(
-                        c, structure, solids, define)
+                        c, structure, solids, define, remap=remap)
 
             # Write assembly definitions
             for c in fn.children:
                 if c.node_type == GdmlNodeType.ASSEMBLY_NODE and c.name:
                     self._write_assembly_to_structure(
-                        c, structure, solids, define)
+                        c, structure, solids, define, remap=remap)
 
             # Flatten: do NOT write the original world volume.
             # Instead, write its child physvols directly into the unified
@@ -337,37 +488,26 @@ class GdmlWriter:
             # This produces a single world box in the output.
             for child in wv.children:
                 if child.node_type == GdmlNodeType.PHYVOL_NODE:
-                    self._write_physvol(child, world_vol, ft, define)
+                    self._write_physvol(child, world_vol, ft, define, remap)
 
-        # Copy define entries (positions, rotations, constants, etc.)
-        # from each file's original <define> into the output, so that
-        # positionref/rotationref references (and tessellated vertex refs)
-        # resolve correctly in the flattened output.
+        # Copy the (renamed) define entries from each file's original
+        # <define> into the output, so that positionref/rotationref and
+        # tessellated vertex references resolve in the flattened file.
         for fn in files:
-            raw_def = fn.raw_define_xml
-            if not raw_def:
-                continue
-            try:
-                def_elem = ET.fromstring(raw_def)
-                _strip_element_text(def_elem)
-                for child in def_elem:
-                    name = child.get("name")
-                    if name:
-                        existing = define.find(f"./*[@name='{name}']")
-                        if existing is None:
-                            define.append(child)
-            except Exception:
-                pass
+            for child in defs_by_file.get(id(fn), ()):
+                define.append(child)
 
         structure.append(world_vol)
 
     # ── Volume writer ─────────────────────────────────────────────
 
     def _check_write_solid(self, parent: ET.Element,
-                           node: GdmlNode, name: str) -> None:
+                           node: GdmlNode, name: str,
+                           remap: Optional[Dict[str, str]] = None) -> None:
         if name in self._written_solids:
             return
         self._written_solids.add(name)
+        self._tick()
 
         # Use raw XML for complex solids (polycone, xtru, booleans, etc.)
         # for perfect round-trip fidelity
@@ -375,6 +515,7 @@ class GdmlWriter:
             raw_elem = ET.fromstring(node.raw_solid_xml)
             raw_elem.set("name", name)
             _strip_element_text(raw_elem)  # avoid extra blank lines in output
+            _apply_ref_remap(raw_elem, remap)
             parent.append(raw_elem)
             return
 
@@ -411,11 +552,13 @@ class GdmlWriter:
                                    solids: ET.Element,
                                    define: ET.Element,
                                    parent_ft: Optional[Placement] = None,
-                                   _depth: int = 0) -> None:
+                                   _depth: int = 0,
+                                   remap: Optional[Dict[str, str]] = None) -> None:
         name = vn.name or "unnamed"
         if name in self._written_vols:
             return
         self._written_vols.add(name)
+        self._tick()
 
         vol = ET.SubElement(structure, "volume")
         vol.set("name", name)
@@ -440,26 +583,29 @@ class GdmlWriter:
         # Children: physvols and nested volumes
         for c in vn.children:
             if c.node_type == GdmlNodeType.PHYVOL_NODE:
-                self._write_physvol(c, vol, parent_ft, define)
+                self._write_physvol(c, vol, parent_ft, define, remap)
             elif c.node_type == GdmlNodeType.VOLUME_NODE:
                 self._write_volume_to_structure(
-                    c, structure, solids, define, None, _depth + 1)
+                    c, structure, solids, define, None, _depth + 1, remap)
 
     def _write_assembly_to_structure(self, asm_node: GdmlNode,
-                                      structure: ET.Element,
-                                      solids: ET.Element,
-                                      define: ET.Element) -> None:
+                                     structure: ET.Element,
+                                     solids: ET.Element,
+                                     define: ET.Element,
+                                     remap: Optional[Dict[str, str]] = None
+                                     ) -> None:
         """Write an <assembly> element with its physvol children."""
         name = asm_node.name or "unnamed_assembly"
         asm = ET.SubElement(structure, "assembly")
         asm.set("name", name)
+        self._tick()
 
         for c in asm_node.children:
             if c.node_type == GdmlNodeType.PHYVOL_NODE:
-                self._write_physvol(c, asm, None, define)
+                self._write_physvol(c, asm, None, define, remap)
             elif c.node_type == GdmlNodeType.VOLUME_NODE:
                 self._write_volume_to_structure(
-                    c, structure, solids, define, None)
+                    c, structure, solids, define, None, 0, remap)
 
     # ── Physvol writer ────────────────────────────────────────────
 
@@ -474,23 +620,19 @@ class GdmlWriter:
     def _write_physvol(self, pv_node: GdmlNode,
                        parent_vol: ET.Element,
                        parent_ft: Optional[Placement],
-                       define: ET.Element) -> None:
+                       define: ET.Element,
+                       remap: Optional[Dict[str, str]] = None) -> None:
         # Add comment if overridden
         is_overridden = self._has_override(pv_node)
         effective = self._get_effective(pv_node)
+        self._tick()
 
-        # Merge file_transform into placement
+        # Bake the file-level transform into the placement. Adding the two
+        # placements component-wise (the old behaviour) only works for pure
+        # translations: a rotated file transform must also rotate the child's
+        # offset, and the two rotations compose as matrices.
         if parent_ft is not None:
-            effective = Placement(
-                x=effective.x + parent_ft.x,
-                y=effective.y + parent_ft.y,
-                z=effective.z + parent_ft.z,
-                rot_x=effective.rot_x + parent_ft.rot_x,
-                rot_y=effective.rot_y + parent_ft.rot_y,
-                rot_z=effective.rot_z + parent_ft.rot_z,
-                unit=effective.unit or parent_ft.unit,
-                rot_unit=effective.rot_unit or parent_ft.rot_unit
-            )
+            effective = compose_placements(parent_ft, effective)
 
         if is_overridden:
             parts = []
@@ -535,6 +677,8 @@ class GdmlWriter:
         # position — prefer original positionref when values are unchanged
         orig_pos = pv_node.placement or Placement()
         pv_positionref = (pv_node.gdml_attrs or {}).get("positionref")
+        if pv_positionref and remap:
+            pv_positionref = remap.get(pv_positionref, pv_positionref)
         pos_changed = (
             abs(effective.x - orig_pos.x) > 1e-9 or
             abs(effective.y - orig_pos.y) > 1e-9 or
@@ -553,6 +697,8 @@ class GdmlWriter:
         # rotation — prefer original rotationref when values are unchanged
         orig_rot = pv_node.placement or Placement()
         pv_rotationref = (pv_node.gdml_attrs or {}).get("rotationref")
+        if pv_rotationref and remap:
+            pv_rotationref = remap.get(pv_rotationref, pv_rotationref)
         rot_changed = (
             abs(effective.rot_x - orig_rot.rot_x) > 1e-9 or
             abs(effective.rot_y - orig_rot.rot_y) > 1e-9 or

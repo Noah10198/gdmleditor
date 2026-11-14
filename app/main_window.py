@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QTextEdit, QSplitter, QVBoxLayout,
     QWidget, QFileDialog, QMessageBox, QDockWidget, QToolBar,
     QPushButton, QHBoxLayout, QStatusBar, QLabel, QDialog,
-    QStackedWidget, QSizePolicy,
+    QStackedWidget, QSizePolicy, QProgressBar,
 )
 from PyQt6.QtCore import Qt, QTimer, QThread, QObject, pyqtSignal
 from PyQt6.QtGui import QAction, QPalette, QColor, QFont
@@ -69,6 +69,32 @@ class _ImportWorker(QObject):
             else:
                 self.file_parsed.emit(filepath, False, msg, None)
         self.all_done.emit()
+
+
+class _ExportWorker(QObject):
+    """Serialises the GDML tree off the GUI thread."""
+
+    progress = pyqtSignal(int, str)
+    done = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, root_node, overrides: dict, filepath: str, mat_lib):
+        super().__init__()
+        self._root = root_node
+        self._overrides = overrides
+        self._filepath = filepath
+        self._mat_lib = mat_lib
+
+    def run(self):
+        try:
+            from core.gdml_writer import GdmlWriter
+            GdmlWriter().write(
+                self._root, self._overrides, self._filepath,
+                mat_lib=self._mat_lib,
+                progress_cb=lambda pct, msg: self.progress.emit(pct, msg))
+            self.done.emit(self._filepath)
+        except Exception as e:
+            self.failed.emit(str(e))
 
 
 class _TransformSession:
@@ -170,6 +196,10 @@ class MainWindow(QMainWindow):
         # Background import tracking
         self._import_thread: Optional[QThread] = None
         self._import_worker: Optional[_ImportWorker] = None
+
+        # Background export tracking
+        self._export_thread: Optional[QThread] = None
+        self._export_worker: Optional[_ExportWorker] = None
 
         # Open (non-modal) transform dialogs, keyed by target entry id
         self._transform_sessions: dict = {}
@@ -373,8 +403,6 @@ class MainWindow(QMainWindow):
         """Initialize interference detection panel (hidden by default)"""
         self._interference_panel = InterferencePanel(self._gdml_agent)
         self._interference_panel.setObjectName("InterferencePanel")
-        self._interference_panel.highlight_requested.connect(
-            self._on_interference_highlight)
         # Not added to dock area yet — shown on demand
 
     def _init_log_panel(self):
@@ -406,9 +434,40 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
     def _init_status_bar(self):
-        """Initialize status bar"""
+        """Initialize status bar
+
+        The progress cell follows the cad2gdml convention: a thin bar plus a
+        label naming the running task, resident in the status bar so its
+        appearance never shifts the cells around it.
+        """
         self._status_label = QLabel("Ready")
         self.statusBar().addPermanentWidget(self._status_label)
+
+        self._task_label = QLabel("")
+        self._task_label.setContentsMargins(8, 0, 8, 0)
+        self._task_bar = QProgressBar()
+        self._task_bar.setFixedWidth(120)
+        self._task_bar.setFixedHeight(10)
+        self._task_bar.setTextVisible(False)
+        self._task_bar.setRange(0, 100)
+        self._task_bar.setValue(0)
+        self.statusBar().addPermanentWidget(self._task_label)
+        self.statusBar().addPermanentWidget(self._task_bar)
+
+    # ── Status-bar task progress ─────────────────────────────────
+
+    def _task_start(self, text: str):
+        self._task_label.setText(text)
+        self._task_bar.setValue(0)
+
+    def _task_update(self, percent: int, text: str = ""):
+        self._task_bar.setValue(max(0, min(100, int(percent))))
+        if text:
+            self._task_label.setText(text)
+
+    def _task_finish(self, text: str = "", ok: bool = True):
+        self._task_bar.setValue(100 if ok else 0)
+        self._task_label.setText(text)
 
     def _connect_signals(self):
         """Connect signals"""
@@ -600,18 +659,6 @@ class MainWindow(QMainWindow):
         self._interference_panel.raise_()
         self._interference_panel.activateWindow()
 
-    def _on_interference_highlight(self, entry_id_a: str, entry_id_b: str):
-        """Highlight colliding volumes in 3D scene."""
-        if not self._vtk_widget:
-            return
-        scene = self._vtk_widget.get_scene()
-        # Highlight single volume if only one provided
-        if entry_id_b:
-            scene.highlight_volumes([entry_id_a, entry_id_b])
-        elif entry_id_a:
-            scene.highlight_volumes([entry_id_a])
-        self._vtk_widget.refresh()
-
     def _on_export_gdml(self):
         """Export GDML file with all placement overrides applied."""
         file_path, _ = QFileDialog.getSaveFileName(
@@ -620,31 +667,60 @@ class MainWindow(QMainWindow):
         )
         if not file_path:
             return
+        if self._export_thread and self._export_thread.isRunning():
+            QMessageBox.information(
+                self, "Export in Progress",
+                "An export is already running. Please wait for it to finish.")
+            return
+
         self._logger.log_system(f"Exporting to: {file_path}")
 
-        try:
-            from core.gdml_writer import GdmlWriter
-            root = self._gdml_agent.get_root_node()
-            overrides = self._gdml_agent.get_all_placement_overrides()
+        # Check world material consistency (multi-file merge)
+        world_mats = self._gdml_agent.get_world_materials()
+        if len(world_mats) > 1:
+            QMessageBox.information(
+                self, "World Material",
+                "Detected multiple worlds with different materials.\n"
+                "The system will use G4_AIR instead.")
 
-            # Check world material consistency (multi-file merge)
-            world_mats = self._gdml_agent.get_world_materials()
-            if len(world_mats) > 1:
-                QMessageBox.information(
-                    self, "World Material",
-                    "Detected multiple worlds with different materials.\n"
-                    "The system will use G4_AIR instead.")
+        root = self._gdml_agent.get_root_node()
+        overrides = self._gdml_agent.get_all_placement_overrides()
 
-            writer = GdmlWriter()
-            writer.write(root, overrides, file_path, mat_lib=self._mat_lib)
-            self._logger.log_system("  [OK] Export complete")
-        except Exception as e:
-            self._logger.log_system(
-                f"  [ERR] Export failed: {e}",
-                level=LogLevel.ERROR)
-            QMessageBox.warning(
-                self, "Export Error",
-                f"Failed to export GDML:\n{e}")
+        self._task_start("Exporting GDML…")
+        self._export_worker = _ExportWorker(root, overrides, file_path,
+                                            self._mat_lib)
+        self._export_thread = QThread(self)
+        self._export_worker.moveToThread(self._export_thread)
+        self._export_thread.started.connect(self._export_worker.run)
+        self._export_worker.progress.connect(self._on_export_progress)
+        self._export_worker.done.connect(self._on_export_done)
+        self._export_worker.failed.connect(self._on_export_failed)
+        self._export_thread.finished.connect(self._export_worker.deleteLater)
+        self._export_thread.finished.connect(self._export_thread.deleteLater)
+        self._export_thread.start()
+
+    def _on_export_progress(self, percent: int, message: str):
+        self._task_update(percent, f"Exporting GDML — {message}")
+
+    def _on_export_done(self, file_path: str):
+        self._logger.log_system("  [OK] Export complete")
+        self._task_finish(f"Exported: {Path(file_path).name}")
+        self._finish_export_thread()
+
+    def _on_export_failed(self, message: str):
+        self._logger.log_system(f"  [ERR] Export failed: {message}",
+                                level=LogLevel.ERROR)
+        self._task_finish("Export failed", ok=False)
+        self._finish_export_thread()
+        QMessageBox.warning(self, "Export Error",
+                            f"Failed to export GDML:\n{message}")
+
+    def _finish_export_thread(self):
+        if self._export_thread is not None:
+            self._export_thread.quit()
+            self._export_thread.wait()
+            self._export_thread = None
+            self._export_worker = None
 
     def _on_clear_all(self):
         """Clear all data"""
@@ -1286,6 +1362,9 @@ class MainWindow(QMainWindow):
         if self._import_thread and self._import_thread.isRunning():
             self._import_thread.quit()
             self._import_thread.wait(2000)
+        if self._export_thread and self._export_thread.isRunning():
+            self._export_thread.quit()
+            self._export_thread.wait(2000)
         if self._vtk_widget:
             self._vtk_widget.cleanup()
         super().closeEvent(event)

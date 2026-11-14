@@ -34,6 +34,7 @@ from vtkmodules.vtkFiltersSources import vtkCubeSource, vtkSphereSource
 
 from core.detector_factory import SPHERE
 from core.gdml_tree import GdmlNode, GdmlNodeType, Placement
+from core.placement import world_matrix
 from vtk_engine import DETECTOR_COLOR, WORLD_BOX_COLOR
 from vtk_engine.vtk_solid_factory import VtkSolidFactory
 
@@ -222,13 +223,10 @@ class VtkScene:
         if poly is None:
             return None
 
-        pos = actor.GetPosition()
-        ori = actor.GetOrientation()
+        # actor.GetMatrix() carries the composed placement (user matrix), so
+        # the baked mesh is by construction what the viewport shows.
         t = vtkTransform()
-        t.Translate(pos)
-        t.RotateZ(ori[2])
-        t.RotateX(ori[1])
-        t.RotateY(ori[0])
+        t.SetMatrix(actor.GetMatrix())
         tpd = vtkTransformPolyDataFilter()
         tpd.SetInputData(poly)
         tpd.SetTransform(t)
@@ -395,51 +393,15 @@ class VtkScene:
         so it stays fixed at the origin. Only the content geometry inside it
         moves/rotates. This lets users see geometry poking out of the world
         box after transform, and then Redefine World to re-envelop.
+
+        The chain is composed as real matrices (see core.placement). Summing
+        angles/offsets - the old behaviour - is only right when a single
+        ancestor is rotated, and even then only for one rotation axis.
         """
-        tx, ty, tz = 0.0, 0.0, 0.0
-        rx, ry, rz = 0.0, 0.0, 0.0
-        is_world = node.node_type == GdmlNodeType.WORLD_NODE
-
-        current = node.parent
-        while current is not None:
-            if current.node_type == GdmlNodeType.PHYVOL_NODE:
-                # Start from the original GDML placement, then check for override
-                p = current.placement
-                if self._override_provider and current.entry_id:
-                    override = self._override_provider(current.entry_id)
-                    if override is not None:
-                        p = override
-                if p is not None:
-                    tx += p.x
-                    ty += p.y
-                    tz += p.z
-                    rx += p.rot_x
-                    ry += p.rot_y
-                    rz += p.rot_z
-            elif current.node_type == GdmlNodeType.GDML_FILE:
-                # World node stays at origin — only content volumes move
-                if not is_world:
-                    ft = current.file_transform
-                    if ft is not None:
-                        tx += ft.x
-                        ty += ft.y
-                        tz += ft.z
-                        rx += ft.rot_x
-                        ry += ft.rot_y
-                        rz += ft.rot_z
-            current = current.parent
-
-        actor.SetPosition(tx, ty, tz)
-        # GDML uses a PASSIVE (frame) convention for rotations, while
-        # VTK's SetOrientation is an ACTIVE (object) rotation.
-        # The two are inverses of each other, so GDML values must be
-        # negated to produce the correct visual result.
-        # NOTE: set it unconditionally, even for all-zero. Fresh actors from
-        # a rebuild default to (0,0,0) so this is a no-op for them, but this
-        # method is also used to refresh an existing actor in place (live
-        # transform preview) - an actor that was rotated must be able to
-        # return to zero instead of keeping its previous orientation.
-        actor.SetOrientation(-rx, -ry, -rz)
+        matrix = world_matrix(node, self._override_provider)
+        actor.SetPosition(0.0, 0.0, 0.0)
+        actor.SetOrientation(0.0, 0.0, 0.0)
+        actor.SetUserMatrix(matrix.GetMatrix())
 
     def update_placement(self, node: GdmlNode):
         """Update node placement"""

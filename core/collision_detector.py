@@ -5,87 +5,74 @@ import random
 from typing import Dict, List, Optional, Tuple, Callable
 from vtkmodules.vtkCommonTransforms import vtkTransform
 from core.gdml_tree import GdmlNode, GdmlNodeType, Placement
+from core.placement import euler_from_matrix, world_matrix
 
 AABB = Tuple[float, float, float, float, float, float]  # xmin,xmax,ymin,ymax,zmin,zmax
 
 
-def compute_half_size(node: GdmlNode) -> Tuple[float, float, float]:
-    """Conservative half-size (hx, hy, hz) for any solid type."""
-    p = node.solid_params
-    if not p:
-        return (0.0, 0.0, 0.0)
+def local_bounds(node: GdmlNode) -> AABB:
+    """Bounds of the solid in its own frame (xmin..zmax).
+
+    Tessellated/xtru solids carry real vertex data: their mesh is not
+    necessarily centred on the volume origin (CAD exports keep the CAD
+    coordinates), so both the centre and the extents have to come from the
+    vertices.  Parametric solids are symmetric about the origin.
+    """
+    p = node.solid_params or {}
     tag = node.gdml_tag
 
-    if tag == 'box':
-        return (p.get('x', 0.0), p.get('y', 0.0), p.get('z', 0.0))
-    if tag in ('sphere', 'orb'):
-        r = p.get('rmax', 0.0)
-        return (r, r, r)
-    if tag in ('tube', 'tubs', 'twistedtube'):
-        r = p.get('rmax', 0.0)
-        z = p.get('z', 0.0) * 0.5
-        return (r, r, z)
-    if tag in ('cone', 'twistedcone', 'cons'):
-        r = max(p.get('rmax1', 0.0), p.get('rmax2', 0.0))
-        z = p.get('z', 0.0) * 0.5
-        return (r, r, z)
-    if tag in ('polycone', 'genericPolycone'):
+    vertices = p.get('vertices')
+    if isinstance(vertices, dict) and vertices:
+        xs = [v[0] for v in vertices.values()]
+        ys = [v[1] for v in vertices.values()]
+        zs = [v[2] for v in vertices.values()]
+        return (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
+
+    hx = hy = hz = 0.0
+    if tag == 'box':                      # GDML box attributes are full lengths
+        hx, hy, hz = p.get('x', 0.0) / 2, p.get('y', 0.0) / 2, p.get('z', 0.0) / 2
+    elif tag in ('sphere', 'orb'):
+        hx = hy = hz = p.get('rmax', 0.0)
+    elif tag in ('tube', 'tubs', 'twistedtube'):
+        hx = hy = p.get('rmax', 0.0)
+        hz = p.get('z', 0.0) * 0.5
+    elif tag in ('cone', 'twistedcone', 'cons'):
+        hx = hy = max(p.get('rmax1', 0.0), p.get('rmax2', 0.0))
+        hz = p.get('z', 0.0) * 0.5
+    elif tag in ('polycone', 'genericPolycone'):
         zplanes = p.get('zplanes', [])
         if zplanes:
             zs = [zp['z'] for zp in zplanes]
-            rs = [max(zp.get('rmax', 0), zp.get('rmin', 0)) for zp in zplanes]
-            r = max(rs)
-            z = (max(zs) - min(zs)) * 0.5
-            return (r, r, z)
-        return (0.0, 0.0, 0.0)
-    if tag == 'ellipsoid':
-        return (p.get('ax', 0.0), p.get('by', 0.0), p.get('cz', 0.0))
-    if tag == 'torus':
-        return (p.get('rmax', p.get('rtor', 0.0)),
-                p.get('rmax', p.get('rtor', 0.0)),
-                p.get('rmax', p.get('rtor', 0.0)))
-    if tag in ('tessellated', 'xtru'):
-        vertices = p.get('vertices')
-        if isinstance(vertices, dict) and vertices:
-            xs = [v[0] for v in vertices.values()]
-            ys = [v[1] for v in vertices.values()]
-            zs = [v[2] for v in vertices.values()]
-            return ((max(xs) - min(xs)) * 0.5,
-                    (max(ys) - min(ys)) * 0.5,
-                    (max(zs) - min(zs)) * 0.5)
-    # Fallback: first three numeric values
-    num_vals = [v for v in p.values() if isinstance(v, (int, float))]
-    return (float(num_vals[0]) if len(num_vals) > 0 else 0.0,
-            float(num_vals[1]) if len(num_vals) > 1 else 0.0,
-            float(num_vals[2]) if len(num_vals) > 2 else 0.0)
+            hx = hy = max(max(zp.get('rmax', 0), zp.get('rmin', 0))
+                          for zp in zplanes)
+            hz = (max(zs) - min(zs)) * 0.5
+    elif tag == 'ellipsoid':
+        hx, hy, hz = p.get('ax', 0.0), p.get('by', 0.0), p.get('cz', 0.0)
+    elif tag == 'torus':
+        hx = hy = hz = p.get('rmax', p.get('rtor', 0.0))
+    else:
+        nums = [v for v in p.values() if isinstance(v, (int, float))]
+        hx = float(nums[0]) if len(nums) > 0 else 0.0
+        hy = float(nums[1]) if len(nums) > 1 else 0.0
+        hz = float(nums[2]) if len(nums) > 2 else 0.0
+
+    return (-hx, hx, -hy, hy, -hz, hz)
+
+
+def compute_half_size(node: GdmlNode) -> Tuple[float, float, float]:
+    """Half extents (hx, hy, hz) of the solid's local bounds."""
+    xmin, xmax, ymin, ymax, zmin, zmax = local_bounds(node)
+    return ((xmax - xmin) * 0.5, (ymax - ymin) * 0.5, (zmax - zmin) * 0.5)
 
 
 def compute_world_transform(
     node: GdmlNode,
     override_provider: Optional[Callable[[str], Optional[Placement]]] = None,
 ) -> Tuple[float, float, float, float, float, float]:
-    """World-space (tx, ty, tz, rx, ry, rz) — mirrors vtk_scene placement."""
-    tx = ty = tz = rx = ry = rz = 0.0
-    is_world = (node.node_type == GdmlNodeType.WORLD_NODE)
-
-    current = node.parent
-    while current is not None:
-        if current.node_type == GdmlNodeType.PHYVOL_NODE:
-            p = current.placement
-            if override_provider and current.entry_id:
-                override = override_provider(current.entry_id)
-                if override:
-                    p = override
-            if p:
-                tx += p.x; ty += p.y; tz += p.z
-                rx += p.rot_x; ry += p.rot_y; rz += p.rot_z
-        elif current.node_type == GdmlNodeType.GDML_FILE and not is_world:
-            ft = current.file_transform
-            if ft:
-                tx += ft.x; ty += ft.y; tz += ft.z
-                rx += ft.rot_x; ry += ft.rot_y; rz += ft.rot_z
-        current = current.parent
-
+    """World-space (tx, ty, tz, rx, ry, rz) of the node's own frame."""
+    m = world_matrix(node, override_provider)
+    tx, ty, tz = m.GetPosition()
+    rx, ry, rz = euler_from_matrix(m.GetMatrix())
     return tx, ty, tz, rx, ry, rz
 
 
@@ -93,45 +80,19 @@ def compute_world_aabb(
     node: GdmlNode,
     override_provider: Optional[Callable[[str], Optional[Placement]]] = None,
 ) -> AABB:
-    """World-space AABB for a volume node."""
-    hx, hy, hz = compute_half_size(node)
-    tx, ty, tz, rx, ry, rz = compute_world_transform(node, override_provider)
+    """World-space AABB for a volume node, from its real local bounds."""
+    xmin, xmax, ymin, ymax, zmin, zmax = local_bounds(node)
+    corners = [(x, y, z) for x in (xmin, xmax)
+               for y in (ymin, ymax) for z in (zmin, zmax)]
 
-    # Local bounding box corners
-    corners = [
-        (-hx, -hy, -hz), ( hx, -hy, -hz),
-        (-hx,  hy, -hz), ( hx,  hy, -hz),
-        (-hx, -hy,  hz), ( hx, -hy,  hz),
-        (-hx,  hy,  hz), ( hx,  hy,  hz),
-    ]
-
-    if abs(rx) < 1e-6 and abs(ry) < 1e-6 and abs(rz) < 1e-6:
-        xmin = tx + min(c[0] for c in corners)
-        xmax = tx + max(c[0] for c in corners)
-        ymin = ty + min(c[1] for c in corners)
-        ymax = ty + max(c[1] for c in corners)
-        zmin = tz + min(c[2] for c in corners)
-        zmax = tz + max(c[2] for c in corners)
-        return xmin, xmax, ymin, ymax, zmin, zmax
-
-    # Use VTK transform matching actor orientation.
-    # Must match VtkScene.get_world_polydata / _apply_node_placement:
-    #   SetOrientation(-rx, -ry, -rz) applies body-frame Y(-rx) → X(-ry) → Z(-rz)
-    #   which in vtkTransform pre-multiply order means: RotateZ(-rz) → RotateX(-ry) → RotateY(-rx)
     t = vtkTransform()
-    t.Translate(tx, ty, tz)
-    t.RotateZ(-rz)
-    t.RotateX(-ry)
-    t.RotateY(-rx)
+    t.SetMatrix(world_matrix(node, override_provider).GetMatrix())
 
-    xmin = ymin = zmin = float('inf')
-    xmax = ymax = zmax = float('-inf')
+    xs, ys, zs = [], [], []
     for cx, cy, cz in corners:
         wx, wy, wz = t.TransformPoint(cx, cy, cz)
-        xmin = min(xmin, wx); xmax = max(xmax, wx)
-        ymin = min(ymin, wy); ymax = max(ymax, wy)
-        zmin = min(zmin, wz); zmax = max(zmax, wz)
-    return xmin, xmax, ymin, ymax, zmin, zmax
+        xs.append(wx); ys.append(wy); zs.append(wz)
+    return (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
 
 
 def aabb_overlap(aabb1: AABB, aabb2: AABB) -> Optional[Tuple[float, float, float]]:

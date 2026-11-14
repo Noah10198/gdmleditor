@@ -22,7 +22,11 @@ from vtkmodules.vtkFiltersSources import (
     vtkCylinderSource,
     vtkParametricFunctionSource,
 )
-from vtkmodules.vtkFiltersModeling import vtkLinearExtrusionFilter
+from vtkmodules.vtkFiltersModeling import (
+    vtkLinearExtrusionFilter,
+    vtkRotationalExtrusionFilter,
+)
+from vtkmodules.vtkFiltersCore import vtkTriangleFilter
 from vtkmodules.vtkRenderingCore import (
     vtkActor,
     vtkPolyDataMapper,
@@ -329,14 +333,22 @@ class VtkSolidFactory:
         h = z
         n = self.THETA_RESOLUTION
 
-        if rmin <= 0:
-            # Solid cylinder: use VTK source (fast, no boolean needed)
+        if rmin <= 0 and is_full:
+            # Solid cylinder: VTK source is watertight and cheap.  Its axis is
+            # +Y though, while a GDML tube is centred on Z.
             source = vtkCylinderSource()
             source.SetRadius(rmax)
             source.SetHeight(h)
             source.SetResolution(n)
+            source.CappingOn()
             source.Update()
-            return source.GetOutput()
+            return self._y_to_z(source.GetOutput())
+
+        if not is_full:
+            # Partial tube: revolve the radial profile, which yields the outer
+            # and inner walls, the top/bottom caps and the two flat ends at
+            # startphi / startphi+deltaphi.
+            return self._create_partial_tube(rmin, rmax, h, startphi, deltaphi)
 
         # --- Hollow tube: build mesh manually ---
         points = vtkPoints()
@@ -402,6 +414,56 @@ class VtkSolidFactory:
         pd.SetPolys(triangles)
         return pd
 
+    def _y_to_z(self, pd: vtkPolyData) -> vtkPolyData:
+        """Rotate a mesh whose axis follows +Y onto the GDML tube axis (+Z)."""
+        t = vtkTransform()
+        t.RotateX(90.0)
+        f = vtkTransformPolyDataFilter()
+        f.SetInputData(pd)
+        f.SetTransform(t)
+        f.Update()
+        return f.GetOutput()
+
+    def _create_partial_tube(self, rmin: float, rmax: float, h: float,
+                             startphi: float, deltaphi: float) -> vtkPolyData:
+        """Revolve a radial (r, z) profile -> wedge of a tube, caps included."""
+        r0 = max(rmin, 0.0)
+        zh = h * 0.5
+        n = max(3, int(round(self.THETA_RESOLUTION * deltaphi / 360.0)))
+
+        loop = [(r0, -zh), (rmax, -zh), (rmax, zh), (r0, zh)]
+        points = vtkPoints()
+        for r, zz in loop:
+            points.InsertNextPoint(r, 0.0, zz)
+        lines = vtkCellArray()
+        for i in range(len(loop)):
+            lines.InsertNextCell(2)
+            lines.InsertCellPoint(i)
+            lines.InsertCellPoint((i + 1) % len(loop))
+
+        profile = vtkPolyData()
+        profile.SetPoints(points)
+        profile.SetLines(lines)
+
+        revolve = vtkRotationalExtrusionFilter()
+        revolve.SetInputData(profile)
+        revolve.SetResolution(n)
+        revolve.SetAngle(deltaphi)
+        revolve.SetCapping(True)
+        revolve.Update()
+
+        tri = vtkTriangleFilter()
+        tri.SetInputData(revolve.GetOutput())
+        tri.Update()
+
+        t = vtkTransform()
+        t.RotateZ(startphi)
+        f = vtkTransformPolyDataFilter()
+        f.SetInputData(tri.GetOutput())
+        f.SetTransform(t)
+        f.Update()
+        return f.GetOutput()
+
     def _create_cone(self, params: Dict[str, float]) -> vtkPolyData:
         """Create a cone solid (G4Cons)"""
         rmin1 = params.get("rmin1", 0.0)
@@ -438,11 +500,12 @@ class VtkSolidFactory:
                 seg_source.SetResolution(self.THETA_RESOLUTION // 4)
                 seg_source.Update()
 
-                # Translate each segment
+                # Segment centre, then rotate the +Y source axis onto +Z
                 from vtkmodules.vtkCommonTransforms import vtkTransform
                 from vtkmodules.vtkFiltersGeneral import vtkTransformPolyDataFilter
                 transform = vtkTransform()
-                transform.Translate(0, 0, z0)
+                transform.Translate(0, 0, z0 + h * 0.5)
+                transform.RotateX(90.0)
                 tfilter = vtkTransformPolyDataFilter()
                 tfilter.SetInputData(seg_source.GetOutput())
                 tfilter.SetTransform(transform)

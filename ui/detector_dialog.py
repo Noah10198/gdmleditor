@@ -31,7 +31,9 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, pyqtSignal
 
-from core.detector_factory import SHAPES, derive_world_size, is_valid_name
+from core.detector_factory import (
+    SHAPES, SPHERE, derive_world_size, format_size_text, is_valid_name,
+)
 
 
 class DetectorDialog(QDialog):
@@ -139,10 +141,13 @@ class DetectorDialog(QDialog):
         form.addRow("Solid name", self._name_edit)
 
         defaults = self._spec["defaults"]
+        mins = self._spec.get("mins", {})
         for key, label in self._spec["params"]:
             spin = QDoubleSpinBox()
             spin.setDecimals(3)
-            spin.setRange(0.001, 1.0e7)
+            # RMin of a sphere may be 0 (= solid ball); every other size must
+            # be positive, so the floor is per key.
+            spin.setRange(float(mins.get(key, 0.001)), 1.0e7)
             spin.setSingleStep(1.0)
             spin.setValue(float(defaults.get(key, 1.0)))
             spin.setSuffix(" mm")
@@ -194,8 +199,7 @@ class DetectorDialog(QDialog):
     def _update_summary(self):
         """Show the resulting sizes, or where they came from, in millimetres."""
         params = self._read_params_mm()
-        mm_text = " × ".join(f"{v:g}" for v in params.values())
-        lines = [f"Detector:  {mm_text} mm"]
+        lines = [f"Detector:  {format_size_text(self._shape, params)}"]
 
         world = self._current_world_mm()
         lines.append(f"World:  {world[0]:g} × {world[1]:g} × {world[2]:g} mm")
@@ -223,8 +227,16 @@ class DetectorDialog(QDialog):
                 f"'{name}' is already used in this project.\n"
                 "Pick another name — it names both the solid and the new file.")
             return
-        if any(spin.value() <= 0 for spin in self._spins.values()):
+        if any(spin.value() <= 0 for key, spin in self._spins.items()
+               if self._spec.get("mins", {}).get(key, 0.001) > 0):
             QMessageBox.warning(
                 self, "Invalid size", "All dimensions must be greater than zero.")
+            return
+        if self._shape == SPHERE and (self._spins["rmin"].value()
+                                      >= self._spins["rmax"].value()):
+            QMessageBox.warning(
+                self, "Invalid size",
+                "RMin must be smaller than RMax: a GDML <sphere> is the "
+                "region between the two radii. Set RMin = 0 for a solid ball.")
             return
         self.accept()

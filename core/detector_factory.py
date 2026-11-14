@@ -39,8 +39,14 @@ SHAPES: Dict[str, dict] = {
     },
     SPHERE: {
         "label": "Sphere",
-        "params": (("rmax", "RMax"),),
-        "defaults": {"rmax": 50.0},
+        # GDML <sphere> is not a ball but the region between two radii:
+        # rmin = 0 degenerates to the solid ball, rmin > 0 is a spherical
+        # shell of thickness (rmax - rmin). Asking only for RMax made every
+        # sphere solid, so RMin is exposed as well.
+        "params": (("rmin", "RMin"), ("rmax", "RMax")),
+        "defaults": {"rmin": 0.0, "rmax": 50.0},
+        # Spin-box floor per key: only rmin may legitimately be 0.
+        "mins": {"rmin": 0.0},
     },
 }
 
@@ -97,10 +103,14 @@ def derive_world_size(params_mm: Dict[str, float]) -> Tuple[float, float, float]
 
 def format_size_text(shape: str, params_mm: Dict[str, float]) -> str:
     """Human-readable size for the log line, e.g. '100 x 100 x 3 mm'."""
+    if shape == SPHERE:
+        rmax = params_mm.get("rmax", 0.0)
+        rmin = params_mm.get("rmin", 0.0)
+        if rmin > 0:
+            return f"RMin={rmin:g} / RMax={rmax:g} mm (shell)"
+        return f"RMax={rmax:g} mm (solid)"
     keys = SHAPES[shape]["params"]
-    single = len(keys) == 1
-    parts = [(f"{label}=" if single else "") + f"{params_mm.get(key, 0.0):g}"
-             for key, label in keys]
+    parts = [f"{params_mm.get(key, 0.0):g}" for key, _ in keys]
     return " x ".join(parts) + " mm"
 
 

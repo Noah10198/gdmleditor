@@ -25,7 +25,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core.collision_detector import (
-    compute_world_transform, compute_half_size,
+    compute_world_transform, compute_world_aabb,
     generate_full_pairs, generate_sampled_pairs,
 )
 from core.gdml_tree import GdmlNode, GdmlNodeType
@@ -104,7 +104,8 @@ class _CollisionWorker(QThread):
     progress = pyqtSignal(int, int)          # checked, total
     result   = pyqtSignal(int, int, str, float, float, float)  # idx_a, idx_b, other_name, ox, oy, oz (AABB overlap)
     finished = pyqtSignal()
-    no_collision = pyqtSignal(int)           # idx → ✅
+    no_collision = pyqtSignal(int)           # idx → ✅ (every pair of that volume was checked)
+    skipped      = pyqtSignal(int, str)      # idx, reason (status left as "not verified")
 
     def __init__(self, volumes: List[GdmlNode], pairs: List[Tuple[int, int]],
                  polydatas: List, override_provider=None):
@@ -149,22 +150,10 @@ class _CollisionWorker(QThread):
         vtkLogger.SetStderrVerbosity(vtkLogger.VERBOSITY_OFF)
 
         from vtkmodules.vtkFiltersGeneral import vtkIntersectionPolyDataFilter
-        from vtkmodules.vtkFiltersCore import vtkTriangleFilter
 
-        # Preprocess polydata: convert triangle strips → clean triangles
-        clean_pds = []
-        for pd in self._polydatas:
-            if pd is None:
-                clean_pds.append(None)
-                continue
-            from vtkmodules.vtkCommonDataModel import vtkPolyData
-            tri = vtkTriangleFilter()
-            tri.SetInputData(pd)
-            tri.Update()
-            # Deep copy so each output is independent
-            out = vtkPolyData()
-            out.DeepCopy(tri.GetOutput())
-            clean_pds.append(out)
+        # The caller hands over private, triangulated copies (see _isolate), so
+        # this thread never touches the meshes the viewport is rendering.
+        clean_pds = self._polydatas
 
         # Precompute AABBs from actual mesh vertices (exact, no approximation)
         aabbs = []
@@ -175,6 +164,14 @@ class _CollisionWorker(QThread):
                 aabbs.append(cpd.GetBounds())  # (xmin,xmax,ymin,ymax,zmin,zmax)
 
         collided: Dict[int, set] = {}
+        # Every pair a volume takes part in has to be tested before that volume
+        # may be reported clean: in Sampling mode most pairs are never looked
+        # at, and a ✅ then claims more than was checked.
+        pairs_per_volume: Dict[int, int] = {}
+        for a, b in self._pairs:
+            pairs_per_volume[a] = pairs_per_volume.get(a, 0) + 1
+            pairs_per_volume[b] = pairs_per_volume.get(b, 0) + 1
+        tested: Dict[int, int] = {}
         done = 0
 
         for idx_a, idx_b in self._pairs:
@@ -188,6 +185,9 @@ class _CollisionWorker(QThread):
                 done += 1
                 self.progress.emit(done, total)
                 continue
+
+            tested[idx_a] = tested.get(idx_a, 0) + 1
+            tested[idx_b] = tested.get(idx_b, 0) + 1
 
             # Stage 1: AABB quick rejection
             ba = aabbs[idx_a]
@@ -223,6 +223,19 @@ class _CollisionWorker(QThread):
                 except Exception:
                     n_cells = 0
 
+                if n_cells == 0 and not self._related(self._volumes[idx_a],
+                                                      self._volumes[idx_b]):
+                    # Surfaces that do not cross can still interpenetrate: a
+                    # small part swallowed by an unrelated big one produces no
+                    # intersection lines at all, and the old code called that
+                    # "no interference".
+                    # A volume that sits inside its own mother (or any ancestor
+                    # in the placement tree) is legitimate containment, not an
+                    # overlap, so those pairs are never reported here.
+                    if (self._enclosed(cpd_a, cpd_b)
+                            or self._enclosed(cpd_b, cpd_a)):
+                        n_cells = 1
+
                 if n_cells > 0:
                     # Real collision confirmed
                     other = self._volumes[idx_b]
@@ -239,13 +252,63 @@ class _CollisionWorker(QThread):
 
         self._restore_vtk_messages()
 
-        # Emit ✅ for volumes with no collisions at all
-        all_indices = set(range(len(self._volumes)))
-        collided_indices = set(collided.keys())
-        for idx in all_indices - collided_indices:
-            self.no_collision.emit(idx)
+        # ✅ only for volumes whose every pair was actually evaluated
+        for idx in range(len(self._volumes)):
+            if idx in collided:
+                continue
+            if pairs_per_volume.get(idx, 0) and \
+                    tested.get(idx, 0) >= pairs_per_volume[idx]:
+                self.no_collision.emit(idx)
+            else:
+                self.skipped.emit(idx, "not every pair was checked")
 
         self.finished.emit()
+
+    @staticmethod
+    def _related(a: GdmlNode, b: GdmlNode) -> bool:
+        """True when one node is an ancestor of the other in the placement tree."""
+        n = a.parent
+        while n is not None:
+            if n is b:
+                return True
+            n = n.parent
+        n = b.parent
+        while n is not None:
+            if n is a:
+                return True
+            n = n.parent
+        return False
+
+    @staticmethod
+    def _enclosed(points_pd, surface_pd, limit: int = 2000) -> bool:
+        """True when every sampled point of `points_pd` lies inside `surface_pd`."""
+        from vtkmodules.vtkFiltersModeling import vtkSelectEnclosedPoints
+        from vtkmodules.vtkFiltersCore import vtkMaskPoints
+
+        src = points_pd
+        if src.GetNumberOfPoints() > limit:
+            mask = vtkMaskPoints()
+            mask.SetInputData(src)
+            mask.SetOnRatio(max(1, int(src.GetNumberOfPoints() / limit)))
+            mask.Update()
+            src = mask.GetOutput()
+
+        try:
+            sel = vtkSelectEnclosedPoints()
+            sel.SetInputData(src)
+            sel.SetSurfaceData(surface_pd)
+            sel.SetTolerance(0.0)
+            sel.SetCheckSurface(False)
+            sel.Update()
+            out = sel.GetOutput()
+            arr = out.GetPointData().GetArray("SelectedPoints")
+            if arr is None or out.GetNumberOfPoints() == 0:
+                return False
+            chosen = sum(1 for i in range(arr.GetNumberOfTuples())
+                         if arr.GetTuple1(i))
+            return chosen == out.GetNumberOfPoints()
+        except Exception:
+            return False
 
 
 # ── View Detail Dialog ─────────────────────────────────────────
@@ -253,12 +316,15 @@ class _CollisionWorker(QThread):
 class _InterferenceDetail(QDialog):
     """Show collision pair with side-by-side 3D render."""
 
+    closed = pyqtSignal()
+
     def __init__(self, vol_a: GdmlNode, vol_b: GdmlNode, entry_a: str, entry_b: str,
                  vtk_scene=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Interference View")
         self.resize(900, 600)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._main_scene = vtk_scene
 
         main_layout = QHBoxLayout(self)
 
@@ -276,8 +342,19 @@ class _InterferenceDetail(QDialog):
             tx, ty, tz, rx, ry, rz = compute_world_transform(vol)
             form.addRow("Position:", QLabel(f"({tx:.1f}, {ty:.1f}, {tz:.1f})"))
             form.addRow("Rotation:", QLabel(f"({rx:.1f}°, {ry:.1f}°, {rz:.1f}°)"))
-            hx, hy, hz = compute_half_size(vol)
-            form.addRow("Half-size:", QLabel(f"{hx:.1f} × {hy:.1f} × {hz:.1f}"))
+            # Show the box the checker actually used rather than a size that
+            # ignored where the mesh sits inside its own frame.
+            bounds = None
+            if vtk_scene is not None and eid:
+                pd = vtk_scene.get_world_polydata(eid)
+                if pd is not None:
+                    bounds = pd.GetBounds()
+            if bounds is None:
+                bounds = compute_world_aabb(vol)
+            form.addRow("World bounds:", QLabel(
+                f"x {bounds[0]:.1f} … {bounds[1]:.1f}\n"
+                f"y {bounds[2]:.1f} … {bounds[3]:.1f}\n"
+                f"z {bounds[4]:.1f} … {bounds[5]:.1f}"))
             left.addWidget(gb)
 
         left.addStretch()
@@ -297,6 +374,9 @@ class _InterferenceDetail(QDialog):
         self._vtk_widget = QVTKRenderWindowInteractor(self)
         self._renderer = vtkRenderer()
         self._renderer.SetBackground(0.12, 0.12, 0.15)
+        # The main view already owns the on-screen context; multisampling plus a
+        # second render window is what makes wglMakeCurrent() start failing.
+        self._vtk_widget.GetRenderWindow().SetMultiSamples(0)
         self._vtk_widget.GetRenderWindow().AddRenderer(self._renderer)
         main_layout.addWidget(self._vtk_widget, 2)
 
@@ -327,23 +407,46 @@ class _InterferenceDetail(QDialog):
         self._renderer.ResetCamera()
         self._renderer.GetActiveCamera().Zoom(1.2)
 
-        # Start interactor after widget is visible
-        QTimer.singleShot(100, self._init_vtk)
+        # Render once the widget has a real size; no Start() here — the main
+        # viewport already runs the interactor loop and a nested one in this
+        # dialog steals the OpenGL context (geometry then vanishes, and the
+        # main view goes blank with wglMakeCurrent errors).
+        QTimer.singleShot(0, self._init_vtk)
 
     def _init_vtk(self):
-        self._vtk_widget.Initialize()
-        self._vtk_widget.GetRenderWindow().GetInteractor().SetInteractorStyle(self._interactor_style)
-        self._vtk_widget.Start()
-        self._vtk_widget.Render()
+        try:
+            self._vtk_widget.Initialize()
+            interactor = self._vtk_widget.GetRenderWindow().GetInteractor()
+            interactor.SetInteractorStyle(self._interactor_style)
+            self._renderer.ResetCamera()
+            self._renderer.GetActiveCamera().Zoom(1.2)
+            self._vtk_widget.GetRenderWindow().Render()
+        except Exception:
+            pass
+
+    def closeEvent(self, event: QCloseEvent):
+        # Release this window's GL context explicitly, otherwise destroying it
+        # while the main render window is current leaves VTK unable to make its
+        # own context current again.
+        try:
+            self._vtk_widget.GetRenderWindow().Finalize()
+        except Exception:
+            pass
+        super().closeEvent(event)
+        # The main viewport lost the current context while this dialog lived;
+        # force it to draw again so it never stays blank.
+        try:
+            if self._main_scene is not None:
+                self._main_scene.render()
+        except Exception:
+            pass
+        self.closed.emit()
 
 
 # ── Main Panel ──────────────────────────────────────────────────
 
 class InterferencePanel(QDialog):
     """Interference detection dialog — triggered from toolbar button."""
-
-    highlight_requested = pyqtSignal(str, str)   # entry_id_a, entry_id_b
-    """Request main 3D view to highlight these two volumes."""
 
     STATUS_NOT_RUN = "—"
     STATUS_OK      = "✅"
@@ -361,6 +464,7 @@ class InterferencePanel(QDialog):
         # Volume lookup: entry_id → tree_item
         self._vol_to_item: Dict[str, QTreeWidgetItem] = {}
         self._collision_map: Dict[str, List[Tuple[GdmlNode, Tuple]]] = {}  # entry_id → [(other_vol, overlap), ...]
+        self._details: List["_InterferenceDetail"] = []
 
         self._build_ui()
 
@@ -439,9 +543,10 @@ class InterferencePanel(QDialog):
         csv_btn.clicked.connect(self._on_export_csv)
         bottom.addWidget(csv_btn)
 
-        hl_btn = QPushButton("🔦 Highlight Checked")
-        hl_btn.clicked.connect(self._on_highlight)
-        bottom.addWidget(hl_btn)
+        ok_btn = QPushButton("OK")
+        ok_btn.setDefault(True)
+        ok_btn.clicked.connect(self._on_ok)
+        bottom.addWidget(ok_btn)
 
         layout.addLayout(bottom)
 
@@ -656,7 +761,7 @@ class InterferencePanel(QDialog):
             if vtk_scene:
                 try:
                     pd = vtk_scene.get_world_polydata(v.entry_id)
-                    polydatas.append(pd)
+                    polydatas.append(self._isolate(pd))
                 except Exception:
                     polydatas.append(None)
             else:
@@ -670,8 +775,23 @@ class InterferencePanel(QDialog):
         self._worker.progress.connect(self._on_progress)
         self._worker.result.connect(self._on_collision)
         self._worker.no_collision.connect(self._on_no_collision)
+        self._worker.skipped.connect(self._on_skipped)
         self._worker.finished.connect(self._on_worker_finished)
         self._worker.start()
+
+    @staticmethod
+    def _isolate(pd):
+        """Private triangulated copy of a scene mesh, safe to use off-thread."""
+        if pd is None:
+            return None
+        from vtkmodules.vtkFiltersCore import vtkTriangleFilter
+        from vtkmodules.vtkCommonDataModel import vtkPolyData
+        tri = vtkTriangleFilter()
+        tri.SetInputData(pd)
+        tri.Update()
+        out = vtkPolyData()
+        out.DeepCopy(tri.GetOutput())
+        return out
 
     def _on_stop(self):
         if self._worker:
@@ -710,6 +830,26 @@ class InterferencePanel(QDialog):
         item_a = self._vol_to_item.get(vol_a.entry_id)
         if item_a and item_a.checkState(0) == Qt.CheckState.Checked:
             item_a.setText(1, f"{self.STATUS_COL} {other_name}")
+        # The other side of the pair used to be left blank while still being
+        # excluded from the ✅ pass, so its status column stayed empty.
+        name_a = vol_a.gdml_attrs.get("name", vol_a.entry_id or "?")
+        item_b = self._vol_to_item.get(vol_b.entry_id)
+        if item_b and item_b.checkState(0) == Qt.CheckState.Checked \
+                and not item_b.text(1).startswith(self.STATUS_COL):
+            item_b.setText(1, f"{self.STATUS_COL} {name_a}")
+
+    @pyqtSlot(int, str)
+    def _on_skipped(self, idx, reason):
+        w = self._worker
+        if w is None:
+            return
+        try:
+            v = w._volumes[idx]
+        except (IndexError, AttributeError):
+            return
+        item = self._vol_to_item.get(v.entry_id)
+        if item and not item.text(1).startswith(self.STATUS_COL):
+            item.setText(1, f"{self.STATUS_NOT_RUN} {reason}")
 
     @pyqtSlot(int)
     def _on_no_collision(self, idx):
@@ -764,7 +904,16 @@ class InterferencePanel(QDialog):
             dlg = _InterferenceDetail(vol, None,
                                       vol.entry_id, None,
                                       vtk_scene, self)
+        # A second OpenGL window must not be garbage collected while it holds
+        # the context, so the panel keeps the reference until it closes.
+        self._details.append(dlg)
+        dlg.closed.connect(lambda: self._forget_detail(dlg))
         dlg.show()  # non-modal
+
+    def _forget_detail(self, dlg):
+        # Deferred: the dialog is still running its own closeEvent here.
+        QTimer.singleShot(0, lambda: (
+            self._details.remove(dlg) if dlg in self._details else None))
 
     # ── Export CSV ───────────────────────────────────────────
 
@@ -792,13 +941,20 @@ class InterferencePanel(QDialog):
         except Exception as e:
             QMessageBox.warning(self, "Error", f"CSV export failed: {e}")
 
-    # ── Highlight ────────────────────────────────────────────
+    # ── Close ────────────────────────────────────────────────
 
-    def _on_highlight(self):
-        """Highlight all colliding volumes in 3D scene."""
-        # Find volumes with collision status
-        for item in self._get_all_vol_items():
-            if item.text(1).startswith(self.STATUS_COL):
-                vol = item.data(0, Qt.ItemDataRole.UserRole)
-                if vol and vol.entry_id:
-                    self.highlight_requested.emit(vol.entry_id, "")
+    def _on_ok(self):
+        """Dismiss the panel (same path as the window close button)."""
+        self.close()
+
+    def closeEvent(self, event: QCloseEvent):
+        """Stop a running check before hiding.
+
+        The worker thread would otherwise keep emitting into a hidden dialog
+        and outlive the panel.
+        """
+        worker = self._worker
+        if worker is not None and worker.isRunning():
+            worker.stop()
+            worker.wait(2000)
+        super().closeEvent(event)
