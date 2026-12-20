@@ -85,11 +85,12 @@ class VtkSolidFactory:
             return
         self._initialized = True
 
-        # 几何缓存：几何键 -> vtkPolyDataMapper。同一 source volume 的多
-        # 物理实例共享一份 polydata/mapper，避免重复网格化、重复 VBO 上传
-        # 与每个 actor 重复编译着色器 —— 上万放置实例的文件（如 g4e 的
-        # 1.6 万 physvol）渲染卡顿与构建慢的主要来源正是重复建几何。
-        self._geometry_cache: Dict[tuple, vtkPolyDataMapper] = {}
+        # Geometry cache: geometry key -> vtkPolyData. Physical instances of
+        # the same source volume share the tessellated polydata, but every
+        # actor gets its own mapper: sharing a mapper across actors is unsafe
+        # because per-actor states such as selection edge visibility can crash
+        # VTK OpenGL2 when one actor enables edges and another does not.
+        self._geometry_cache: Dict[tuple, vtkPolyData] = {}
 
     # ==================== Main creation interface ====================
 
@@ -103,10 +104,12 @@ class VtkSolidFactory:
         Returns:
             vtkActor object, or None if creation fails
         """
-        mapper = self._get_shared_mapper(node)
-        if mapper is None:
+        poly_data = self._get_shared_polydata(node)
+        if poly_data is None:
             return None
 
+        mapper = vtkPolyDataMapper()
+        mapper.SetInputData(poly_data)
         actor = vtkActor()
         actor.SetMapper(mapper)
 
@@ -136,7 +139,7 @@ class VtkSolidFactory:
 
         return actor
 
-    # ==================== Shared geometry / mapper cache ====================
+    # ==================== Shared geometry cache ====================
 
     def clear_cache(self) -> None:
         """清空几何缓存（每次全量 rebuild 前调用，防对象 id 复用错配）。"""
@@ -168,8 +171,9 @@ class VtkSolidFactory:
                 parts.append((k, type(v).__name__, id(v)))
         return tuple(parts)
 
-    def _get_shared_mapper(self, node: GdmlNode) -> Optional[vtkPolyDataMapper]:
-        """取节点几何对应的 mapper；同几何实例共享同一份 polydata + mapper。"""
+    def _get_shared_polydata(self, node: GdmlNode) -> Optional[vtkPolyData]:
+        """Return the polydata for a node's geometry; instances sharing the
+        same geometry share the tessellated polydata only (not the mapper)."""
         key = self._geometry_key(node)
         if key is not None:
             cached = self._geometry_cache.get(key)
@@ -180,11 +184,9 @@ class VtkSolidFactory:
         if poly_data is None:
             return None
 
-        mapper = vtkPolyDataMapper()
-        mapper.SetInputData(poly_data)
         if key is not None:
-            self._geometry_cache[key] = mapper
-        return mapper
+            self._geometry_cache[key] = poly_data
+        return poly_data
 
     def _build_polydata(self, node: GdmlNode) -> Optional[vtkPolyData]:
         """按 solid 类型构建几何 polydata（缓存未命中时的底层路径）。"""

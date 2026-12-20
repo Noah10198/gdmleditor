@@ -25,7 +25,6 @@ from vtkmodules.vtkRenderingCore import (
     vtkCamera,
     vtkCellPicker,
 )
-from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
 from vtkmodules.vtkCommonCore import vtkCommand
 from vtkmodules.vtkCommonDataModel import vtkPolyData
 from vtkmodules.vtkCommonTransforms import vtkTransform
@@ -36,6 +35,7 @@ from core.detector_factory import SPHERE
 from core.gdml_tree import GdmlNode, GdmlNodeType, Placement
 from core.placement import world_matrix
 from vtk_engine import DETECTOR_COLOR, WORLD_BOX_COLOR
+from vtk_engine.safe_trackball import SafeTrackballCamera
 from vtk_engine.vtk_solid_factory import VtkSolidFactory
 
 
@@ -132,8 +132,10 @@ class VtkScene:
     def set_interactor(self, interactor: vtkRenderWindowInteractor):
         """Set interactor and wire up picking observer."""
         self._interactor = interactor
-        style = vtkInteractorStyleTrackballCamera()
+        style = SafeTrackballCamera()
         self._interactor.SetInteractorStyle(style)
+        style.install_guards(interactor)
+        self._interactor_style = style
         # Observer for picking on left click
         self._interactor.AddObserver(
             vtkCommand.LeftButtonPressEvent, self._on_left_click
@@ -457,6 +459,9 @@ class VtkScene:
         """Handle left click: pick actor and call pick_handler."""
         if not self._interactor or not self._pick_handler:
             return
+        style = getattr(self, "_interactor_style", None)
+        if style is not None:
+            style.ensure_camera_safe()
         click_pos = self._interactor.GetEventPosition()
         self._picker.Pick(click_pos[0], click_pos[1], 0, self._renderer)
         actor = self._picker.GetActor()
